@@ -1,0 +1,280 @@
+--- a/MouseHandler.qml
++++ b/MouseHandler.qml
+@@ -16,6 +16,28 @@
+     id: dropArea
+     signal urlsDropped(var urls)
+ 
++    function usbDevice(urls) {
++        if (!urls || urls.length !== 1)
++            return "";
++        const match = String(urls[0]).match(/^file:\/\/\/.*\/USB-([a-zA-Z0-9]+)\.desktop$/);
++        return match ? match[1] : "";
++    }
++
++    function trashAt(event) {
++        const item = target && target.pearTrashItem;
++        if (!item || !item.visible)
++            return null;
++
++        const p = item.mapFromItem(dropArea, event.x, event.y);
++        return (p.x >= 0 && p.x < item.width &&
++                p.y >= 0 && p.y < item.height) ? item : null;
++    }
++
++    function resetUsb() {
++        if (target && target.pearTrashItem)
++            target.pearTrashItem.usbDrag = false;
++    }
++
+     property Item target
+     property Item ignoredItem
+     property Item hoveredItem
+@@ -27,5 +49,8 @@
+     //ignore anything that is neither internal to TaskManager or a URL list
+     onEntered: event => {
++        if (usbDevice(event.urls) && target && target.pearTrashItem)
++            target.pearTrashItem.usbDrag = true;
++
+         if (event.formats.indexOf("text/x-plasmoidservicename") >= 0) {
+             event.accepted = false;
+         }
+@@ -36,6 +61,15 @@
+     }
+ 
+     onPositionChanged: event => {
++        if (usbDevice(event.urls)) {
++            const item = trashAt(event);
++            if (item)
++                item.usbDrag = true;
++            hoveredItem = null;
++            activationTimer.stop();
++            return;
++        }
++
+         if (target.animating) {
+             return;
+         }
+@@ -99,11 +133,25 @@
+     }
+ 
+     onExited: {
++        resetUsb();
+         hoveredItem = null;
+         activationTimer.stop();
+     }
+ 
+     onDropped: event => {
++        resetUsb();
++
++        if (usbDevice(event.urls)) {
++            const item = trashAt(event);
++            if (item) {
++                item.ejectUsb(event.urls[0]);
++                event.accept(Qt.CopyAction);
++            } else {
++                event.accepted = false;
++            }
++            return;
++        }
++
+         // Reject internal drops.
+         if (event.formats.indexOf("application/x-orgkdeplasmataskmanager_taskbuttonitem") >= 0) {
+             event.accepted = false;
+@@ -151,6 +199,8 @@
+         repeat: false
+ 
+         onTriggered: {
++            if (!parent.hoveredItem || !parent.hoveredItem.model)
++                return;
+             if (parent.hoveredItem.model.IsGroupParent) {
+                 TaskTools.createGroupDialog(parent.hoveredItem, tasks);
+             } else if (!parent.hoveredItem.model.IsLauncher) {
+--- a/integrations/PearTrash.qml
++++ b/integrations/PearTrash.qml
+@@ -24,8 +24,43 @@
+     readonly property bool hasContents: dirModelCount > 0
+     property int dirModelCount: 0
+     property bool containsAcceptableDrag: false
++    property bool usbDrag: false
+ 
+-    readonly property string iconName: hasContents ? "user-trash-full" : "user-trash"
++    function isUsbShortcut(url) {
++        return /^file:\/\/\/.*\/USB-[a-zA-Z0-9]+\.desktop$/.test(String(url));
++    }
++
++    function shellQuote(value) {
++        return "'" + String(value).replace(/'/g, "'\\''") + "'";
++    }
++
++    function ejectUsb(url) {
++        if (!isUsbShortcut(url))
++            return;
++
++        const helperUrl = String(Qt.resolvedUrl("usb-eject.py"));
++        if (!helperUrl.startsWith("file:///"))
++            return;
++
++        const helper = decodeURIComponent(helperUrl.slice(7));
++        usbSource.connectSource("python3 " + shellQuote(helper)
++            + " " + shellQuote(url));
++    }
++
++    Plasma5Support.DataSource {
++        id: usbSource
++        engine: "executable"
++        connectedSources: []
++
++        onNewData: function(source, data) {
++            if (data.stderr)
++                console.warn("USB eject:", data.stderr);
++            disconnectSource(source);
++        }
++    }
++
++    readonly property string iconName: usbDrag
++        ? "media-eject" : (hasContents ? "user-trash-full" : "user-trash")
+ 
+     readonly property real _baseSize: Plasmoid.configuration.iconSize
+     readonly property real zoomFactor: DockZoom.calculateZoomFactor(
+@@ -253,20 +288,43 @@
+             preventStealing: true
+ 
+             onDragEnter: function(event) {
+-                root.containsAcceptableDrag = event.mimeData.urls.length > 0
++                const urls = event.mimeData.urls;
++                root.containsAcceptableDrag = urls.length > 0;
++                root.usbDrag = urls.length === 1 && root.isUsbShortcut(urls[0]);
+             }
+-            onDragLeave: root.containsAcceptableDrag = false
++
++            onDragLeave: {
++                root.containsAcceptableDrag = false;
++                root.usbDrag = false;
++            }
+ 
+             onDrop: function(event) {
+-                root.containsAcceptableDrag = false
+-                var urls = event.mimeData.urls
++                root.containsAcceptableDrag = false;
++                root.usbDrag = false;
++                const urls = event.mimeData.urls;
++
++                if (urls.length === 1 && root.isUsbShortcut(urls[0])) {
++                    root.ejectUsb(urls[0]);
++                    event.accept(Qt.CopyAction);
++                    return;
++                }
++
++                // Reject mixed selections containing a USB shortcut.
++                for (let i = 0; i < urls.length; i++) {
++                    if (root.isUsbShortcut(urls[i])) {
++                        event.accept(Qt.IgnoreAction);
++                        return;
++                    }
++                }
++
+                 if (urls.length > 0) {
+-                    for (var i = 0; i < urls.length; i++) {
+-                        trashSource.connectSource("kioclient5 move " + urls[i] + " trash:/")
++                    for (let i = 0; i < urls.length; i++) {
++                        trashSource.connectSource("kioclient5 move "
++                            + root.shellQuote(urls[i]) + " trash:/");
+                     }
+-                    event.accept(Qt.MoveAction)
++                    event.accept(Qt.MoveAction);
+                 } else {
+-                    event.accept(Qt.IgnoreAction)
++                    event.accept(Qt.IgnoreAction);
+                 }
+             }
+         }
+--- /dev/null
++++ b/integrations/usb-eject.py
+@@ -0,0 +1,87 @@
++#!/usr/bin/env python3
++"""Safely unmount a USB volume represented by a USB-DEVICE.desktop shortcut."""
++import configparser
++import json
++from pathlib import Path
++import re
++import shutil
++import subprocess
++import sys
++from urllib.parse import unquote, urlsplit
++
++
++def local_path(url):
++    parsed = urlsplit(url)
++    if parsed.scheme != "file" or parsed.netloc or parsed.query or parsed.fragment:
++        raise ValueError("Expected a local file URL.")
++    path = Path(unquote(parsed.path, errors="strict"))
++    if not path.is_absolute():
++        raise ValueError("Expected an absolute local path.")
++    return path
++
++
++def find_device(nodes, device, usb=False):
++    for node in nodes:
++        is_usb = node.get("tran") == "usb" or usb
++        if node.get("path") == device:
++            return node, is_usb
++        found = find_device(node.get("children", []), device, is_usb)
++        if found:
++            return found
++    return None
++
++
++def eject(url):
++    desktop = Path(subprocess.check_output(
++        ["xdg-user-dir", "DESKTOP"], text=True).strip()).resolve()
++    shortcut = local_path(url)
++    match = re.fullmatch(r"USB-([a-zA-Z0-9]+)\.desktop", shortcut.name)
++    if (not match or shortcut.parent.resolve() != desktop
++            or shortcut.is_symlink() or not shortcut.is_file()):
++        raise ValueError("Not a USB shortcut in the desktop directory.")
++
++    entry = configparser.ConfigParser(interpolation=None)
++    with shortcut.open(encoding="utf-8") as handle:
++        entry.read_file(handle)
++    if entry["Desktop Entry"].get("Type") != "Link":
++        raise ValueError("Not a desktop link.")
++    mount = local_path(entry["Desktop Entry"]["URL"])
++
++    device = "/dev/" + match.group(1)
++    info = json.loads(subprocess.check_output(
++        ["lsblk", "--json", "--output", "NAME,PATH,TRAN,TYPE,MOUNTPOINTS"],
++        text=True))
++    result = find_device(info["blockdevices"], device)
++    if not result:
++        raise ValueError("USB device is no longer present.")
++    node, is_usb = result
++    if not is_usb or node.get("type") not in ("disk", "part"):
++        raise ValueError("Refusing to unmount a non-USB volume.")
++    if str(mount) not in (node.get("mountpoints") or []):
++        raise ValueError("Shortcut no longer matches the mounted USB volume.")
++
++    subprocess.run(["udisksctl", "unmount", "--block-device", device],
++                   check=True)
++
++
++def notify(message):
++    if shutil.which("notify-send"):
++        subprocess.run(["notify-send", "USB eject", message], check=False)
++
++
++def main():
++    try:
++        if len(sys.argv) != 2:
++            raise ValueError("Expected exactly one desktop shortcut URL.")
++        eject(sys.argv[1])
++    except (ValueError, KeyError, OSError, subprocess.SubprocessError,
++            configparser.Error) as error:
++        print(error, file=sys.stderr)
++        notify("Could not unmount the USB volume: " + str(error))
++        return 1
++    notify("USB volume unmounted.")
++    return 0
++
++
++if __name__ == "__main__":
++    sys.exit(main())
